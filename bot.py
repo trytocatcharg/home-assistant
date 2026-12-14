@@ -191,6 +191,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/switch [nombre] — alternar encendido/apagado\n"
         "/schedule — programar (presencia aleatoria u horario fijo)\n"
         "/test — encendido aleatorio (0-10 min), apagado 1 min después\n"
+        "/reset — reconectar enchufes y recargar programaciones\n"
         "/schedules — ver programaciones activas\n"
         "/unschedule <id> — cancelar una programación\n\n"
         f"Enchufes disponibles: {nombres}"
@@ -590,6 +591,28 @@ async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text("\n".join(lineas), parse_mode="Markdown")
 
 
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reset en caliente: recrea las conexiones con los enchufes (por si el
+    router/luz se reinicio y las conexiones tinytuya quedaron podridas) y
+    recarga las programaciones desde disco. No sustituye a reiniciar el
+    contenedor: si el proceso esta muerto o sin red, esto no llega a ejecutarse."""
+    if not is_authorized(update):
+        return
+    await update.message.reply_text("🔄 Recreando conexiones y programaciones...")
+    DEVICES.clear()
+    DEVICES.update(load_devices())
+    for j in scheduler.get_jobs():
+        j.remove()
+    await recover_schedules()
+    if _APP is not None:
+        scheduler.add_job(vigia_red, "interval", minutes=1, args=[_APP],
+                          id="vigia-red", replace_existing=True)
+    await update.message.reply_text(
+        "✅ *Reset hecho* — enchufes reconectados y schedules recargados desde disco.",
+        parse_mode="Markdown",
+    )
+
+
 async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
@@ -670,10 +693,12 @@ async def unschedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 _scheduler_started = False
+_APP = None
 
 
 async def on_startup(app: Application):
-    global _scheduler_started
+    global _scheduler_started, _APP
+    _APP = app
     if not _scheduler_started:
         scheduler.start()
         _scheduler_started = True
@@ -689,6 +714,7 @@ async def on_startup(app: Application):
             ("schedules", "Ver programaciones activas"),
             ("unschedule", "Cancelar: /unschedule <id>"),
             ("test", "Test: enciende y apaga todo con hora aleatoria (0-10 min)"),
+            ("reset", "Reset en caliente: reconecta enchufes y recarga schedules"),
         ]
     )
     log.info("Bot en ejecución con %d enchufe(s): %s", len(DEVICES), ", ".join(DEVICES))
@@ -732,6 +758,7 @@ def main():
     app.add_handler(CommandHandler("schedules", schedules))
     app.add_handler(CommandHandler("unschedule", unschedule))
     app.add_handler(CommandHandler("test", test))
+    app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CallbackQueryHandler(switch_callback, pattern=r"^sw:"))
     app.add_handler(CallbackQueryHandler(schedule_callback, pattern=r"^sch:"))
     app.add_error_handler(error_handler)
