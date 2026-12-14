@@ -11,11 +11,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import tinytuya
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 BASE_DIR = Path(__file__).parent
@@ -136,6 +138,48 @@ def format_status(label: str, dps: dict) -> str:
 
 
 # --- Comandos de Telegram ---
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Errores de red con Telegram: una linea y a otra cosa (se reintentan
+    solos). Cualquier otro error se loguea completo."""
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        log.warning("Error de red con Telegram (se reintenta solo): %s", type(err).__name__)
+        return
+    log.error("Error no manejado en el bot: %s", err, exc_info=err)
+
+
+_red_caida = False
+
+
+async def vigia_red(app: Application):
+    """Comprueba cada minuto si se alcanza Telegram y avisa de caidas y
+    recuperaciones. Util para diagnosticar cortes del NAS/router/ISP."""
+    global _red_caida
+    try:
+        await asyncio.to_thread(httpx.get, "https://api.telegram.org", timeout=10)
+    except Exception:
+        if not _red_caida:
+            _red_caida = True
+            log.warning("Vigia: sin conexion con Telegram")
+            try:
+                await app.bot.send_message(
+                    chat_id=ALLOWED_USER_ID,
+                    text="⚠️ He perdido la conexión con Telegram (corte de red). "
+                         "Reintento automáticamente...",
+                )
+            except Exception:
+                pass
+        return
+    if _red_caida:
+        _red_caida = False
+        try:
+            await app.bot.send_message(
+                chat_id=ALLOWED_USER_ID,
+                text="✅ Conexión con Telegram recuperada.",
+            )
+        except Exception:
+            pass
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
@@ -634,6 +678,8 @@ async def on_startup(app: Application):
         scheduler.start()
         _scheduler_started = True
         await recover_schedules()
+        scheduler.add_job(vigia_red, "interval", minutes=1, args=[app],
+                          id="vigia-red", replace_existing=True)
     await app.bot.set_my_commands(
         [
             ("start", "Ayuda y lista de enchufes"),
@@ -688,6 +734,7 @@ def main():
     app.add_handler(CommandHandler("test", test))
     app.add_handler(CallbackQueryHandler(switch_callback, pattern=r"^sw:"))
     app.add_handler(CallbackQueryHandler(schedule_callback, pattern=r"^sch:"))
+    app.add_error_handler(error_handler)
 
     log.info("Arrancando bot...")
     app.run_polling()
