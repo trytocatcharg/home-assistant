@@ -17,7 +17,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 BASE_DIR = Path(__file__).parent
@@ -141,8 +141,12 @@ def format_status(label: str, dps: dict) -> str:
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     """Errores de red con Telegram: una linea y a otra cosa (se reintentan
-    solos). Cualquier otro error se loguea completo."""
+    solos). BadRequest no es de red: es el mensaje mal formado (p. ej.
+    Markdown roto) y hay que loguearlo completo para poder arreglarlo."""
     err = context.error
+    if isinstance(err, BadRequest):
+        log.error("Telegram rechazo el mensaje (BadRequest): %s", err, exc_info=err)
+        return
     if isinstance(err, (NetworkError, TimedOut)):
         log.warning("Error de red con Telegram (se reintenta solo): %s", type(err).__name__)
         return
@@ -568,6 +572,41 @@ async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
         return
+    if opcion == "delall":
+        partes = query.data.split(":")
+        if len(partes) > 3 and partes[3] == "confirm":
+            n_persist = len(load_schedules())
+            n_jobs = 0
+            for j in scheduler.get_jobs():
+                if j.id == "vigia-red":
+                    continue  # infraestructura interna, no es una programacion
+                j.remove()
+                n_jobs += 1
+            save_schedules([])
+            await query.edit_message_text(
+                f"🗑️ *Eliminadas todas las programaciones* "
+                f"({n_persist} en disco, {n_jobs} tareas activas).",
+                parse_mode="Markdown",
+            )
+        elif len(partes) > 3 and partes[3] == "cancel":
+            await query.edit_message_text("✅ Cancelado — no se ha borrado nada.")
+        else:
+            await query.edit_message_text(
+                "⚠️ ¿Seguro que quieres *borrar todas* las programaciones activas?",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton(
+                            "🗑️ Sí, borrar todas", callback_data="sch:menu:delall:confirm")],
+                        [InlineKeyboardButton(
+                            "✖️ Cancelar", callback_data="sch:menu:delall:cancel")],
+                    ]
+                ),
+            )
+        return
+    if opcion != "presencia":
+        log.warning("Callback de schedule desconocido: %s", query.data)
+        return
     # Activar presencia para TODOS los enchufes, dados independientes por uno
     for key in DEVICES:
         persist_schedule(f"{key}-presencia", [key], "presencia", "presencia", 18, 0)
@@ -648,7 +687,7 @@ async def schedules(update: Update, context: ContextTypes.DEFAULT_TYPE):
             continue  # ruido interno del modo presencia
         nombres_vistos.add(j.id)
         proxima = j.next_run_time.astimezone(MADRID).strftime("%d/%m %H:%M")
-        lineas.append(f"- `{j.id}` → {j.name} (próxima: {proxima})")
+        lineas.append(f"- `{j.id}` → `{j.name}` (próxima: {proxima})")
     for s in load_schedules():
         if s["mode"] != "presencia" or s["id"] in nombres_vistos:
             continue
@@ -661,7 +700,14 @@ async def schedules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(lineas) == 1:
         await update.message.reply_text("📭 No hay programaciones activas.")
         return
-    await update.message.reply_text("\n".join(lineas), parse_mode="Markdown")
+    teclado = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(
+            "🗑️ Borrar todas las programaciones",
+            callback_data="sch:menu:delall")]]
+    )
+    await update.message.reply_text(
+        "\n".join(lineas), parse_mode="Markdown", reply_markup=teclado
+    )
 
 
 async def unschedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
